@@ -89,7 +89,31 @@ EOF
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/oko.mcp.plist
 ```
 
-## 4. Check and manage it
+## 4. Keep worktrees out of a parent folder's index
+
+A session started in a folder that holds several repositories (not a Git
+repository itself) searches everything below it. Git worktrees there are full
+copies of their repository: they make that index larger and can put the wrong
+copy first. Oko lists files with ripgrep, which reads `.ignore` files at any
+level, so skip them in the parent folder:
+
+```zsh
+cat >> ~/work/.ignore <<'EOF'
+# Git worktrees: copies of repositories indexed on their own.
+/*.worktrees/
+/worktrees/
+EOF
+```
+
+Replace `~/work` with your folder and the patterns with where your worktrees
+live. A leading `/` limits a pattern to the folder the `.ignore` is in. Either
+way, a worktree or repository searched directly is still indexed whole:
+`.ignore` only shapes the parent's index. Hidden folders, such as
+`.claude/worktrees/`, are skipped already. The next search uses the change; no
+restart is needed. Inside a Git repository, `.gitignore` works the same way;
+outside one, ripgrep ignores `.gitignore`, so use `.ignore`.
+
+## 5. Check and manage it
 
 ```zsh
 oko status --port 9437                          # running, memory, indexes, Jev cost
