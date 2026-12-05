@@ -4,18 +4,8 @@
 
 ## Set up a project
 
-From the project you want to search, run your Oko executable with `setup`:
-
-```sh
-oko setup                          # Codex (the default)
-oko setup --client claude          # Claude Code
-oko setup --client opencode        # OpenCode 1.x
-oko setup --client pi              # Pi 1.0+
-oko setup --client cursor          # Cursor 3.x
-oko setup --client claude,opencode # several, or: --client all
-# Or select a project explicitly:
-oko setup --root /absolute/path/to/project
-```
+Run `oko setup` from the project you want to search, naming the tools to
+connect ([commands](clients.md#setup)); `--root` selects another project.
 
 Setup installs stable per-user copies of Oko and your available ripgrep binary,
 so deleting the original download does not break the connection. On macOS they
@@ -63,12 +53,9 @@ GUI has a different PATH than your terminal.
 
 Setup launches the installed server and verifies MCP initialization and discovery
 of the search tool. **This verifies the connection, not the agent's actual selection
-of Oko or Jev accuracy.** Start a new session (in Codex, trust the project if
-prompted). Check `/mcp` or `opencode mcp list`, then ask a code-location question.
-
-Setup is **per project**. Run it again for another project. Codex desktop and CLI
-share project MCP configuration for trusted projects; setup does not require a
-separate Codex CLI installation. For downloads, see the [installation guide](installation.md); see [release maintenance](releasing.md).
+of Oko or Jev accuracy:** start a new session and [verify a real search](clients.md#verify-a-real-search).
+Setup is **per project**; run it again for another project. Codex desktop and CLI
+share project MCP configuration for trusted projects.
 
 For Claude Code, setup also writes `.claude/settings.local.json` (machine-local,
 added to `.gitignore`): an allow rule for `mcp__oko__search`, and hooks that run
@@ -157,12 +144,9 @@ oko auth login
 oko mcp --root /absolute/path/to/project
 ```
 
-Your coding tool normally starts this process; it is not an interactive terminal
-command. Configure a local/stdio MCP connection with the absolute path to the
-Oko executable as its command and `mcp`, `--root`, and the absolute project path
-as its arguments. No HTTP listener or extra runtime is needed. The current
-working directory is used when `--root` is omitted. Set the root explicitly in
-GUI clients; their working directory may not be your project.
+Your coding tool starts this process; [connect your coding tool](clients.md)
+shows each tool's configuration. Without `--root` the current working directory
+is searched.
 
 The server exposes `search` with these inputs:
 
@@ -295,18 +279,15 @@ them, e.g. "`getFirstForwardedValue` is defined in 2 shown files with nearly
 the same code: …". An agent that edits the first excerpt it sees would
 otherwise change the copy the request did not mean.
 
-Parsed files are chunked along their definitions, and definitions shorter than
-20 lines share one ranked section, so Jev judges several of them at once. The
-answer then shows the definition in that section that holds most of the
+When the ranked section holds several short definitions (see chunking in
+[search](search.md#code-search)), the answer shows the one that holds most of the
 question: its words weighed by how few of the section's definitions share them,
 twice when they are in the definition's name. Import lines never decide what is
 shown; they name what a question asks about without doing it. A short
 neighbour in the same section, directly before or after, also comes with the
 match when its code (not its comments) does a part of the question the shown
 lines do not, such as the `begin` that resets a counter above the `finish` that
-records it. In 0.6.0 the line with the most question words chose the definition,
-earliest first; on replayed agent sessions that showed a constructor instead of
-the lookup the question described, and dropped such neighbours.
+records it.
 
 Most responses use one or two of the three excerpt slots and a fraction of the
 response cap. A spare slot is given to a candidate Jev rated from 0.35 up to its
@@ -363,19 +344,6 @@ extent cannot be established, Oko returns bounded source context marked
 `truncated` rather than treating a header as a complete implementation.
 The cached TypeScript parser establishes function boundaries for union and
 structural return annotations; uncertain lexical-only boundaries use the fallback.
-
-Normal searches rank compact, line-labelled previews instead of full chunks.
-Preview size adapts to the 48,000-byte Jev request budget; when not every
-candidate fits in full, the shortlist's first 15 get fuller previews. Winner IDs
-map back to original source, so preview markers are never mistaken for source.
-Previews prioritize declaration names, attached source annotations or comments,
-and implementation statements. Adjacent decorator context can be recovered from
-the already loaded corpus; this adds no file reads or provider requests. These
-are lexical hints, not parser-verified classifications of tests or functions.
-The CLI's `ask` also uses these ranking previews, while retaining its existing
-up-to-five-result output. Generic `rank` input is unchanged.
-See [source evidence validation](../benchmarks/source-evidence.md) for the snippet
-repair checks and the limits of the ranking evidence changes.
 
 The agent receives a single copy of the evidence: no `structuredContent` and no
 output schema. Clients that receive both forms show the model two copies or only
@@ -435,17 +403,20 @@ additions, edits, removals, and scope changes rebuild the affected statistics.
 `navigationMs` measures rebuilding the syntax lookup indexes from cached facts.
 `scanLoadOverlapped` reports concurrent disk loading and scanning. Individual
 phase durations can overlap and must not be added to estimate total time.
-`shortlistMs` measures query ranking after preparation. CLI `ask --json` exposes
-the same cache metadata in its `cache` field.
+`readFiles` counts paths attempted, including files rejected by the text and
+size checks, and `reusedContents` the captures reused without reading;
+`validation` and `validationReason` say whether the request checked all
+contents or reused unchanged captures. `shortlistMs` measures query ranking
+after preparation. CLI `ask --json` exposes the same cache metadata in its
+`cache` field.
 
 See [context packet validation](../benchmarks/context-packet.md) for offline
 coverage checks, local overhead measurements, and validation limits.
 
-Normal mode judges a nonempty shortlist in one Jev request, with an
-independent relevance judgment for each candidate, and judges connected files
-and further keyword matches in two requests beside it. Only the shortlist's
-request decides what is shown or whether the search falls back to keyword order. Deep mode is
-bounded to five local actions in MCP, unlike the CLI's optional unbounded mode.
+A normal search makes the Jev requests described in [search](search.md#code-search);
+only the shortlist's request decides what is shown or whether the search falls
+back to keyword order. Deep mode is bounded to five local actions in MCP, unlike
+the CLI's optional unbounded mode.
 A normal MCP search waits four seconds for each Jev request (`OKO_JEV_TIMEOUT_MS`,
 500–10000). Jev usually answers in about half a second; when it is slow,
 unreachable, rate-limited, or returns a server error, the search returns the
@@ -469,23 +440,15 @@ workspace snapshot, so parallel searches do not repeat a scan. Cancellation
 stops before the next search phase or provider call; it does not interrupt a
 filesystem scan or an already-running synchronous HTTP request.
 
-Credentials are resolved on each call from the server environment, the configured
-root's `.env`, or the OS credential store. Model-selected subdirectories do not
-change the credential source. Discovery and startup do not require a key. For
-local-only testing, launch `oko mcp --root /path/to/project --no-jev`; this skips
-credential loading and rejects deep searches.
+Credentials are resolved on each call, in the order [configuration](configuration.md)
+gives, from the configured root, never a model-selected subdirectory. Discovery
+and startup need no key; `--no-jev` skips credential loading and rejects deep
+searches.
 
-Searches rescan current files on each call and cannot select a directory outside
-the configured root. File discovery ignores user ripgrep configuration and skips
-files resolving outside the searched directory. This is an application boundary,
-not an operating-system sandbox. Existing ignored-file and file-size rules apply.
-Normal/deep searches send selected snippets to TypeSafe, as described in [privacy](privacy.md).
-
-The server advertises when to use Oko, but connecting it does not force the agent
-to choose it over native search. Codex project setup is available above. Release
-packages are tested with the CLI and stdio MCP protocol on each CI target.
-Automated Rust tests cover actual stdio messages and mock Jev
-requests without real credentials.
+Searches cannot select a directory outside the configured root, and file
+discovery ignores user ripgrep configuration and skips files resolving outside
+the searched directory. This is an application boundary, not an
+operating-system sandbox.
 
 ## Names
 
@@ -536,7 +499,7 @@ twelve) and the response cap by 5,000 bytes (up to 36,000). The first
 question leads the notes, the floor and the metrics; `retrieval.questions`
 records each question's results, pins, Jev calls and timing.
 
-Shapes that used to be refused are answered as meant: a `question` beside
+Other shapes are accepted: a `question` beside
 `questions` joins them, one entry in `questions` is a plain question, more
 than eight keep the first eight with a note, `symbols` beside `questions`
 adds those definitions (labelled `symbols`), `mode: usages` or `enumerate`
@@ -672,11 +635,8 @@ the question mentions, or after ten answers or ten idle minutes:
 Index: 25,873 of 26,687 files (814 skipped: 17 over size, 797 unreadable), 20,250 parsed for symbols (js, tsx, ts, jsx), watched
 ```
 
-Files are discovered with `rg --files`. Text files up to 256 KiB are indexed
-whole; files of a parsed language up to 1 MiB are indexed by their
-definitions only (a generated table gets no chunks; a minified file is
-skipped); binary, non-UTF-8, blank and larger files are skipped and counted.
-`watched` means the index is kept current by the file watcher, `rescanned`
+Which files are indexed and which are skipped is described in
+[search](search.md#code-search). `watched` means the index is kept current by the file watcher, `rescanned`
 that this search re-validated it, `built now` that it was just created. When a
 word of the question is the file stem of a skipped file, that file is named
 with its size. The counts are recorded under `coverage` in the metrics.
@@ -693,8 +653,8 @@ instead of stdio: one process for every Claude Code session, so a repository
 is scanned and watched once however many sessions search it. Without `--root`,
 a search's directory is its absolute `directory`, else one relative to the
 client's `X-Oko-Directory` header (setup sends `${PWD}`), else the client's
-first MCP root; the Git repository holding it is indexed. The eight
-repositories searched last stay prepared in memory. Each session keeps its own
+first MCP root. Each searched directory has its own index; the eight Git
+repositories searched last keep theirs prepared in memory. Each session keeps its own
 memory of what it was sent; the server advertises MCP revisions up to
 2025-11-25, the last with sessions. Credentials come from the server's
 environment, the `.env` of the directory it was started in, or the OS

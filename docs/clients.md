@@ -7,8 +7,9 @@ Use absolute paths for both the executable and project so the connection also
 works when a GUI app has a different PATH. Examples below use placeholders;
 replace them with your actual paths. `command -v oko` shows your installed binary.
 
-Oko uses local stdio MCP: the coding tool starts the process. There is no separate
-HTTP server to deploy. Oko exposes one tool, `search`.
+Oko is a local stdio MCP server that the coding tool starts; Claude Code can
+instead share [one server](mcp.md#shared-server---port) across sessions. It
+exposes `search`, and `history` for past Claude Code sessions.
 
 ## Setup
 

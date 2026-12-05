@@ -71,7 +71,10 @@ chunk: shaped like the shortlist, they fell out of the Agent Retrieval Bench's
 top 20 on tests and ripple tasks.
 Preview selection itself adds no model requests. Each Jev request keeps the
 60-item, 48,000-byte budget (32,000 in 0.6.0: previews then averaged about
-250 bytes and Jev rejected code it could not see). See the
+250 bytes and Jev rejected code it could not see). Winner IDs map back to
+original source, so preview markers are never mistaken for source. The CLI's
+`ask` uses the same previews. See [source evidence
+validation](../benchmarks/source-evidence.md) for the preview checks and the
 [rank-fusion audit](../benchmarks/rank-fusion.md) for offline results and limits;
 the [earlier shortlist audit](../benchmarks/shortlist.md) documents the prior design.
 

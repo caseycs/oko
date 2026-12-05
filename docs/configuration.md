@@ -111,12 +111,8 @@ search with timings, retrieval metadata, and the structured result packet; see t
 result contains source evidence only. The file includes source excerpts and the
 question, so keep it private. This setting is not read from `.env`.
 
-JSON cache timings distinguish preparation reuse (`reusedFiles`, `rebuiltFiles`)
-from source I/O (`readFiles`, `reusedContents`). `readFiles` counts paths attempted,
-including files rejected by the text/size checks. `validation` and
-`validationReason` explain whether a request checked all contents or reused
-unchanged captures. These fields help distinguish cold-start cost from repeated
-MCP searches.
+The cache timings in `ask --json` and the metrics file are described under
+[timings](mcp.md#timings-and-retrieval-metadata).
 
 For a local release build instead of installation, run
 `cargo build --release --locked --bin oko`. The executable is
