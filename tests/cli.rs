@@ -610,3 +610,42 @@ fn environment_and_offline_mode_bypass_unreadable_env_file() {
         .unwrap();
     assert_eq!(success(output)["ranking"], "input");
 }
+
+#[test]
+fn history_needs_a_config_directory_and_searches_it_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("claude");
+    std::fs::create_dir_all(config.join("projects/-work-app")).unwrap();
+    std::fs::write(
+        config.join("projects/-work-app/s1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"s1","cwd":"/work/app","timestamp":"2026-11-01T10:00:00Z",
+                "message":{"content":"migrate the orders table"}})
+        ),
+    )
+    .unwrap();
+    let output = command(temp.path())
+        .args(["history", "--no-jev"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CONFIG_DIR is required"));
+    let output = command(temp.path())
+        .args(["history"])
+        .arg(&config)
+        .args(["--no-jev", "orders", "migration"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Keyword order (--no-jev)."), "{text}");
+    assert!(
+        text.contains("s1.jsonl:1\n  migrate the orders table"),
+        "{text}"
+    );
+}

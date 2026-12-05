@@ -149,7 +149,8 @@ stable binary location. These options also support isolated setup tests.
 
 ## Local MCP server (experimental)
 
-The same Rust binary can expose one `search` tool to MCP clients over stdio:
+The same Rust binary can expose a `search` tool to MCP clients over stdio
+(and a deferred `history` tool, see [Session history](#session-history)):
 
 ```sh
 oko auth login
@@ -679,3 +680,90 @@ skipped); binary, non-UTF-8, blank and larger files are skipped and counted.
 that this search re-validated it, `built now` that it was just created. When a
 word of the question is the file stem of a skipped file, that file is named
 with its size. The counts are recorded under `coverage` in the metrics.
+
+## Shared server (`--port`)
+
+```sh
+oko mcp --port 9437                                 # one server for every session
+oko setup --client claude --port 9437 --root ~      # connect Claude Code to it
+```
+
+`oko mcp --port PORT` serves streamable HTTP at `http://127.0.0.1:PORT/mcp`
+instead of stdio: one process for every Claude Code session, so a repository
+is scanned and watched once however many sessions search it. Without `--root`,
+a search's directory is its absolute `directory`, else one relative to the
+client's `X-Oko-Directory` header (setup sends `${PWD}`), else the client's
+first MCP root; the Git repository holding it is indexed. The eight
+repositories searched last stay prepared in memory. Each session keeps its own
+memory of what it was sent; the server advertises MCP revisions up to
+2025-11-25, the last with sessions. Credentials come from the server's
+environment, the `.env` of the directory it was started in, or the OS
+credential store, never from a searched repository.
+
+`oko setup --client claude --port PORT` connects Claude Code in every project
+to that server: a user-scoped connection that sends the session's directory,
+with the hooks, permission and instructions in Claude Code's user settings
+(`~/.claude`, or `CLAUDE_CONFIG_DIR`). Setup does not start the server; keep it
+running yourself, and restart it after `oko upgrade`.
+
+The server listens on loopback only and checks the `Host` header, but it has no
+authentication: any local process can search any directory the user can read.
+
+### Status
+
+The shared server answers `GET /status` outside MCP with its own account of
+itself: version, pid, uptime, resident memory, and the repositories and session
+histories it holds in memory. `oko status --port PORT` reads it and adds what
+is on disk and what Jev has cost:
+
+```
+Oko 0.9.1 running on http://127.0.0.1:9437/mcp: pid 22789, up 3h 12m, 278 MiB resident.
+In memory: 1 indexed directory, 1 session history.
+  /Users/me/github/app
+  /Users/me/.claude
+Indexes on disk: 400 MiB in 144 files, /Users/me/Library/Caches/oko/search; largest:
+     192 MiB  /Users/me/work/monorepo
+      77 MiB  /Users/me/work
+Session histories on disk: 21 MiB in 2 files, /Users/me/Library/Caches/oko/history.
+Jev since 2026-10-11: 3379 calls, 39.4M input tokens, $1.6547 at $0.042 per million input tokens.
+```
+
+Each index file names its repository in its header, so the five largest are
+listed by repository. The Jev line totals every request in the local cost log
+(see `oko stats` in [configuration](configuration.md)). Without `--port`, only
+the disk and Jev lines are shown. A server older than `/status`, or another
+program on the port, is reported as such.
+
+## Session history
+
+`history` searches past Claude Code sessions: the user's prompts and Claude's
+text replies, not tool calls, tool output, thinking or subagent transcripts.
+It takes two required inputs, `config_dir` (the Claude Code config directory
+whose sessions to search, as an absolute path or starting with `~/`) and
+`question`. Oko keeps no list of config directories: the caller names one on
+every call, so one shared server serves several Claude Code profiles. The same
+search runs in a terminal:
+
+```sh
+oko history "$CLAUDE_CONFIG_DIR" "why did we drop the retry queue?"
+oko history "$CLAUDE_CONFIG_DIR" --no-jev "retry queue"
+```
+
+The first search of a config directory reads every `projects/*/*.jsonl`
+transcript (about a second for 1.5 GB of transcripts holding 17,000 prompts
+and replies) and saves the parsed messages; later searches read only what was
+appended to a transcript since, and reread one that shrank. The server keeps
+each history in memory after its first search. A line still being written is
+left for the next search.
+
+Keyword ranking (BM25 over stemmed words, newest first among equal scores)
+picks up to 60 messages, and Jev judges them, as for code. Up to five are
+shown, each as date (UTC), who wrote it, project directory, branch and
+session, the transcript's `path:line`, and about 700 characters of the message
+around the first word of the question. When Jev rejects them all, the closest
+keyword matches are named in one line each. When Jev is slow, unreachable or
+overloaded, keyword order is shown with a note; `--no-jev` (or a `--no-jev`
+server) shows keyword order without a request.
+
+The tool is deferred (no `alwaysLoad`), so it costs no schema on turns that do
+not use it.

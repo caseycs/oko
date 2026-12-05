@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nNormal ranking requires a TypeSafe key: run `oko auth login`, set TYPESAFE_API_KEY, or use .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--port PORT] [--no-jev]\n       oko auth login|status|logout\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko history CONFIG_DIR [--no-jev] \"question\"\n       oko status [--port PORT]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nNormal ranking requires a TypeSafe key: run `oko auth login`, set TYPESAFE_API_KEY, or use .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -124,6 +124,43 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
         bail!("--deep uses Jev and cannot be combined with --no-jev.");
     }
     Ok(parsed)
+}
+
+/// `oko history CONFIG_DIR [--no-jev] question`: past Claude Code sessions of
+/// one config directory, its index built on the first search and updated on
+/// each.
+fn history(args: &[String], cwd: &Path) -> Result<()> {
+    let usage = "Usage: oko history CONFIG_DIR [--no-jev] \"question\"";
+    let no_jev = args.iter().any(|arg| arg == "--no-jev");
+    if let Some(flag) = args
+        .iter()
+        .find(|arg| arg.starts_with("--") && *arg != "--no-jev")
+    {
+        bail!("Unknown option {flag}.\n{usage}");
+    }
+    let mut rest = args.iter().filter(|arg| *arg != "--no-jev");
+    let config = rest
+        .next()
+        .with_context(|| format!("CONFIG_DIR is required.\n{usage}"))?;
+    let question = rest.map(String::as_str).collect::<Vec<_>>().join(" ");
+    if question.trim().is_empty() {
+        bail!("A question is required.\n{usage}");
+    }
+    let config = oko::history::config_directory(config)?;
+    let key = if no_jev { None } else { api_key(cwd)? };
+    let prepared = oko::history::History::open(&config).prepare(&question)?;
+    print!(
+        "{}",
+        prepared.answer(
+            &question,
+            &oko::history::Options {
+                api_key: key,
+                no_jev,
+                timeout: ranking::JEV_TIMEOUT,
+            },
+        )?
+    );
+    Ok(())
 }
 
 pub(crate) fn api_key(cwd: &Path) -> Result<Option<String>> {
@@ -680,6 +717,12 @@ fn run() -> Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "stats") {
         return oko::jev_log::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "status") {
+        return mcp::status(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "history") {
+        return history(&args[1..], &cwd);
     }
     let parsed = parse_arguments(&args).map_err(|error| anyhow::anyhow!("{error}\n\n{USAGE}"))?;
     let key = if parsed.no_jev { None } else { api_key(&cwd)? };

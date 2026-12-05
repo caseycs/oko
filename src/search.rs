@@ -88,7 +88,7 @@ const NEIGHBOR_SLOTS: usize = 4;
 // A short helper shares its chunk with whatever follows it, such as the start
 // of a test module. Larger neighbours rank on their own words.
 const NEIGHBOR_LINES: usize = 60;
-const STOP_WORDS: &[&str] = &[
+pub(crate) const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "by", "do", "does", "for", "how", "in", "is", "it", "its", "of", "on",
     "or", "the", "this", "that", "to", "what", "when", "where", "which", "who", "why",
 ];

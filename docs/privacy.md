@@ -8,6 +8,10 @@
   snippets. With setup's prompt hook, a prompt that reads as a code question is
   searched as you send it, so its first paragraph is the question. Deep mode
   (`oko ask --deep`) can send more snippets across several requests.
+- **Session history:** `history` and `oko history` read Claude Code transcripts
+  on your machine and save the prompts and replies they hold in a private file
+  in the user cache directory. Jev ranking sends the question and parts of up
+  to 60 matching messages; `--no-jev` keeps the search local.
 - **Local only:** `--no-jev` searches without any network request.
 - **Update check:** once a day Oko asks GitHub for the latest release number,
   and nothing else. `--no-jev` and `OKO_NO_UPDATE_CHECK=1` turn it off.
