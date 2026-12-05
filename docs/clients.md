@@ -8,7 +8,7 @@ works when a GUI app has a different PATH. Examples below use placeholders;
 replace them with your actual paths. `command -v oko` shows your installed binary.
 
 Oko is a local stdio MCP server that the coding tool starts; Claude Code can
-instead share [one server](mcp.md#shared-server---port) across sessions. It
+instead share [one server](mcp_startup.md) across sessions. It
 exposes `search`, and `history` for past Claude Code sessions.
 
 ## Setup

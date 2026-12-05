@@ -664,7 +664,8 @@ credential store, never from a searched repository.
 to that server: a user-scoped connection that sends the session's directory,
 with the hooks, permission and instructions in Claude Code's user settings
 (`~/.claude`, or `CLAUDE_CONFIG_DIR`). Setup does not start the server; keep it
-running yourself, and restart it after `oko upgrade`.
+running yourself, and restart it after `oko upgrade`
+([keep it running on macOS](mcp_startup.md)).
 
 The server listens on loopback only and checks the `Host` header, but it has no
 authentication: any local process can search any directory the user can read.
