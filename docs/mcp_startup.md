@@ -18,18 +18,18 @@ Details: [shared server](mcp.md#shared-server---port),
 
 ## 1. Install Oko
 
-`--port` is not in a published release yet, so build it from this repository.
-You need [Rust](https://rustup.rs/) and ripgrep:
+`--port` is not in a published release yet, so build it from this repository's
+`feat/serve` branch. You need [Rust](https://rustup.rs/) and ripgrep:
 
 ```zsh
 brew install ripgrep
-git clone https://github.com/caseycs/oko.git && cd oko
+git clone --branch feat/serve https://github.com/caseycs/oko.git && cd oko
 cargo install --path . --bin oko --locked
-oko --version
+which oko             # must be ~/.cargo/bin/oko; a Homebrew or install-script oko earlier on PATH has no --port
 oko auth login        # saves your TypeSafe key in the macOS Keychain
 ```
 
-To update later, `git pull` and rerun `cargo install` and the setup below. Do
+To update later, `git pull` on `feat/serve` and rerun `cargo install` and the setup below. Do
 not run `oko upgrade`: it installs the latest published release, which has no
 `--port`.
 
