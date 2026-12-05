@@ -661,8 +661,8 @@ environment, the `.env` of the directory it was started in, or the OS
 credential store, never from a searched repository.
 
 `oko setup --client claude --port PORT` connects Claude Code in every project
-to that server: a user-scoped connection that sends the session's directory,
-with the hooks, permission and instructions in Claude Code's user settings
+to that server: a user-scoped connection that sends the session's directory
+and its Claude Code profile, with the hooks, permission and instructions in Claude Code's user settings
 (`~/.claude`, or `CLAUDE_CONFIG_DIR`). Setup does not start the server; keep it
 running yourself, and restart it after `oko upgrade`
 ([keep it running on macOS](mcp_startup.md)).
@@ -699,11 +699,14 @@ program on the port, is reported as such.
 
 `history` searches past Claude Code sessions: the user's prompts and Claude's
 text replies, not tool calls, tool output, thinking or subagent transcripts.
-It takes two required inputs, `config_dir` (the Claude Code config directory
-whose sessions to search, as an absolute path or starting with `~/`) and
-`question`. Oko keeps no list of config directories: the caller names one on
-every call, so one shared server serves several Claude Code profiles. The same
-search runs in a terminal:
+Its one input is `question`. It searches the Claude Code profile (config
+directory) the connection belongs to, which `oko setup` names in the
+connection: an `X-Claude-Config-Dir` header for a shared server,
+`OKO_CLAUDE_CONFIG_DIR` in a per-project server's environment. Each profile
+keeps its own connection, so a session always searches its own profile, and one
+shared server serves several profiles; Oko keeps no list of them. A connection
+that names none makes `history` say to rerun setup. In a terminal you name the
+profile yourself:
 
 ```sh
 oko history "$CLAUDE_CONFIG_DIR" "why did we drop the retry queue?"

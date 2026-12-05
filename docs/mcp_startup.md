@@ -8,8 +8,8 @@ session connects to, instead of one process per session:
 - **One process, one index per repository.** A repository is scanned and
   watched once, however many sessions search it. Each session searches the
   directory it started in (Claude Code sends it in the `X-Oko-Directory` header).
-- **Two tools:** `search` for code, and `history` for past Claude Code sessions
-  of a config directory the caller names.
+- **Two tools:** `search` for code, and `history` for past sessions of the
+  Claude Code profile the session runs in.
 - **Status:** `oko status --port PORT` shows the server's memory, what it holds,
   the largest indexes on disk and what Jev has cost.
 
@@ -40,22 +40,25 @@ oko setup --client claude --port 9437 --root ~
 ```
 
 This copies `oko` and ripgrep to `~/Library/Application Support/Oko/bin`, the
-copy the server runs. It also adds a user-scoped
-connection to `http://127.0.0.1:9437/mcp`, the hooks, the permission for
-`search` and the search guidance to your Claude Code user settings. For another
-Claude Code profile, run it again with that profile's `CLAUDE_CONFIG_DIR=...` in
-front.
+copy the server runs. It also adds a user-scoped connection to
+`http://127.0.0.1:9437/mcp` that names this profile (`X-Claude-Config-Dir`), so
+`history` searches this profile's sessions, plus the hooks, the permission for
+`search` and the search guidance in your Claude Code user settings. For each
+other Claude Code profile, run it again with that profile's
+`CLAUDE_CONFIG_DIR=...` in front.
 
 Or connect by hand, without hooks or guidance (the server still needs the copy
 from setup, or point step 3 at `$(command -v oko)`):
 
 ```zsh
+PROFILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 claude mcp add-json --scope user oko \
-  '{"type":"http","url":"http://127.0.0.1:9437/mcp","headers":{"X-Oko-Directory":"${PWD}"},"alwaysLoad":true}'
+  '{"type":"http","url":"http://127.0.0.1:9437/mcp","headers":{"X-Oko-Directory":"${PWD}","X-Claude-Config-Dir":"'"$PROFILE"'"},"alwaysLoad":true}'
 ```
 
-Keep the single quotes: Claude Code must receive `${PWD}` as written and fill
-in each session's directory itself.
+The quoting is deliberate: `${PWD}` reaches Claude Code as written, and it fills
+in each session's directory itself; `$PROFILE` is filled in now, with the
+profile this connection belongs to.
 
 ## 3. Start it at login
 

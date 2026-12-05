@@ -11,7 +11,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table, value};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--port PORT] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all five it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--port PORT (with --client claude) connects Claude Code in every project to one\nshared `oko mcp --port PORT` server, which you keep running: the connection is\nuser-scoped and sends each session's directory, and the hooks, permission and\ninstructions go to Claude Code's user settings (~/.claude, or\nCLAUDE_CONFIG_DIR) instead of the project.\n--quiet prints only errors.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--port PORT] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all five it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--port PORT (with --client claude) connects Claude Code in every project to one\nshared `oko mcp --port PORT` server, which you keep running: the connection is\nuser-scoped and sends each session's directory and Claude Code profile, and the hooks, permission and\ninstructions go to Claude Code's user settings (~/.claude, or\nCLAUDE_CONFIG_DIR) instead of the project.\n--quiet prints only errors.";
 const MANAGED: &str = "# Managed by oko setup";
 const START: &str = "<!-- oko:search:start -->";
 const END: &str = "<!-- oko:search:end -->";
@@ -897,6 +897,7 @@ impl Claude {
         rg: &Path,
         offline: bool,
         port: Option<u16>,
+        profile: &Path,
     ) -> Result<()> {
         if replace {
             self.run(&["mcp", "remove", "--scope", self.scope, "oko"])
@@ -905,20 +906,28 @@ impl Claude {
         // Claude Code defers MCP tools behind a tool search: an agent sees only
         // the bare name until it loads the schema, and explorers never do.
         // `alwaysLoad` needs add-json; `mcp add` has no flag for it.
+        // The connection lives in this Claude Code profile, so naming the
+        // profile in it tells `history` whose sessions to search.
+        let profile = profile
+            .to_str()
+            .context("Claude Code config path must be UTF-8")?;
         let server = match port {
             // Claude Code expands ${PWD} per session, so the shared server
             // knows the directory each session started in.
             Some(port) => serde_json::json!({
                 "type": "http",
                 "url": server_url(port),
-                "headers": {"X-Oko-Directory": "${PWD}"},
+                "headers": {"X-Oko-Directory": "${PWD}", "X-Claude-Config-Dir": profile},
                 "alwaysLoad": true,
             }),
             None => serde_json::json!({
                 "type": "stdio",
                 "command": exe.to_str().context("Executable path must be UTF-8")?,
                 "args": server_args(&self.root, offline)?,
-                "env": {"OKO_RIPGREP": rg.to_str().context("ripgrep path must be UTF-8")?},
+                "env": {
+                    "OKO_RIPGREP": rg.to_str().context("ripgrep path must be UTF-8")?,
+                    "OKO_CLAUDE_CONFIG_DIR": profile,
+                },
                 "alwaysLoad": true,
             }),
         }
@@ -945,12 +954,17 @@ fn serves_oko(url: &str) -> bool {
     url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")
 }
 /// Claude Code's user configuration, where a shared server's hooks,
-/// permission and instructions go.
+/// permission and instructions go, and whose sessions `history` searches.
 fn claude_config_dir() -> Result<PathBuf> {
-    Ok(match env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(dir) => dir.into(),
+    let dir = match env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(env::var_os("HOME").context("Cannot locate home directory")?)
             .join(".claude"),
+    };
+    Ok(if dir.is_absolute() {
+        dir
+    } else {
+        env::current_dir()?.join(dir)
     })
 }
 /// Claude Code settings for this project and user: hooks that tell the main
@@ -1617,7 +1631,14 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     healthcheck(&executable, &options.root, &rg, options.offline)?;
     // Before the files: a refusal here leaves the project untouched.
     if let Some((claude, replace)) = &claude {
-        claude.connect(*replace, &executable, &rg, options.offline, options.port)?;
+        claude.connect(
+            *replace,
+            &executable,
+            &rg,
+            options.offline,
+            options.port,
+            &claude_config_dir()?,
+        )?;
     }
     apply(&edits, &install.join("setup-backups"), options.quiet)?;
     for plugin in stale_plugins {

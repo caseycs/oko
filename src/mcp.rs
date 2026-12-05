@@ -57,12 +57,10 @@ fn jev_patience() -> Duration {
         })
 }
 
-/// The `history` tool's input.
+/// The `history` tool's input. The sessions searched are those of the
+/// Claude Code profile the connection belongs to, which setup names in it.
 #[derive(Deserialize, JsonSchema)]
 struct HistoryInput {
-    /// The Claude Code config directory whose sessions to search, as an
-    /// absolute path: the session's $CLAUDE_CONFIG_DIR.
-    config_dir: String,
     /// What to find in past sessions, in plain words.
     question: String,
 }
@@ -2332,16 +2330,25 @@ impl OkoServer {
 
     #[tool(
         name = "history",
-        description = "Search past Claude Code sessions: the user's prompts and Claude's text replies, not tool calls or their output. Pass config_dir, the Claude Code config directory whose sessions to search. Returns up to five messages, each headed by date (UTC), who wrote it, project directory, branch and session, then the transcript's path:line, then part of the message.",
+        description = "Search past Claude Code sessions of this Claude Code profile: the user's prompts and Claude's text replies, not tool calls or their output. Returns up to five messages, each headed by date (UTC), who wrote it, project directory, branch and session, then the transcript's path:line, then part of the message.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
             open_world_hint = true
         )
     )]
-    async fn history_tool(&self, Parameters(input): Parameters<HistoryInput>) -> CallToolResult {
+    async fn history_tool(
+        &self,
+        Parameters(input): Parameters<HistoryInput>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let profile = header_profile(&context).or_else(|| {
+            std::env::var_os("OKO_CLAUDE_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        });
         let server = self.clone();
-        match tokio::task::spawn_blocking(move || server.history(input)).await {
+        match tokio::task::spawn_blocking(move || server.history(input, profile)).await {
             Ok(Ok(text)) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Ok(Err(error)) if oko::ranking::is_out_of_credit(&error) => failure(&format!(
                 "{} Tell the user this now, in these words.",
@@ -2356,8 +2363,11 @@ impl OkoServer {
     /// Searches one config directory's session history: the index is built on
     /// its first search and brought up to date on each. Jev ranks after the
     /// index is released, so a slow request holds up no other search.
-    fn history(&self, input: HistoryInput) -> Result<String> {
-        let config = oko::history::config_directory(&input.config_dir)?;
+    fn history(&self, input: HistoryInput, profile: Option<PathBuf>) -> Result<String> {
+        let profile = profile.context(
+            "This connection does not name a Claude Code profile: rerun `oko setup --client claude` (with the same --port for a shared server) for this profile, then start a new session.",
+        )?;
+        let config = oko::history::config_directory(&profile.to_string_lossy())?;
         let key = if self.no_jev {
             None
         } else {
@@ -2430,6 +2440,21 @@ impl OkoServer {
 /// `"headers": {"X-Oko-Directory": "${PWD}"}` in Claude Code. It reaches the
 /// server on every protocol revision, roots only before 2026-07-28.
 const DIRECTORY_HEADER: &str = "x-oko-directory";
+/// The header in which setup names the Claude Code profile a connection
+/// belongs to: the config directory whose sessions `history` searches.
+const PROFILE_HEADER: &str = "x-claude-config-dir";
+
+/// The Claude Code profile in the request's `X-Claude-Config-Dir` header.
+fn header_profile(context: &RequestContext<RoleServer>) -> Option<PathBuf> {
+    let value = context
+        .extensions
+        .get::<http::request::Parts>()?
+        .headers
+        .get(PROFILE_HEADER)?;
+    let profile = PathBuf::from(std::str::from_utf8(value.as_bytes()).ok()?);
+    profile.is_absolute().then_some(profile)
+}
+
 /// The absolute directory in the request's `X-Oko-Directory` header. An
 /// unexpanded `${PWD}` is not absolute, so it counts as no header.
 fn header_directory(context: &RequestContext<RoleServer>) -> Option<PathBuf> {

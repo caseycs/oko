@@ -357,6 +357,7 @@ fn setup_claude(root: &Path, install: &Path, claude: &Path) -> Output {
         .arg("--install-dir")
         .arg(install)
         .env("OKO_CLAUDE", claude)
+        .env("CLAUDE_CONFIG_DIR", root.with_file_name("claude-profile"))
         .output()
         .unwrap()
 }
@@ -388,7 +389,8 @@ fn claude_setup_registers_a_local_connection_and_writes_its_instructions() {
             "type": "stdio",
             "command": installed.join("oko"),
             "args": ["mcp", "--root", root.canonicalize().unwrap(), "--no-jev"],
-            "env": {"OKO_RIPGREP": installed.join("rg")},
+            // The profile whose sessions `history` searches.
+            "env": {"OKO_RIPGREP": installed.join("rg"), "OKO_CLAUDE_CONFIG_DIR": root.with_file_name("claude-profile")},
             // Loaded up front, so agents and their explorers see the tool itself.
             "alwaysLoad": true,
         })
@@ -476,7 +478,7 @@ fn claude_setup_with_a_port_connects_every_project_to_one_server() {
         serde_json::json!({
             "type": "http",
             "url": "http://127.0.0.1:9437/mcp",
-            "headers": {"X-Oko-Directory": "${PWD}"},
+            "headers": {"X-Oko-Directory": "${PWD}", "X-Claude-Config-Dir": config},
             "alwaysLoad": true,
         })
     );

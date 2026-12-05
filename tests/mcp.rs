@@ -252,9 +252,12 @@ fn stdio_handshake_schema_search_and_fresh_files() {
     // Session history is deferred: it costs no schema on turns that skip it.
     let history = named("history");
     assert!(history.get("_meta").is_none(), "{history}");
-    assert_eq!(
-        history["inputSchema"]["required"],
-        json!(["config_dir", "question"])
+    // The profile comes from the connection, never from the agent.
+    assert_eq!(history["inputSchema"]["required"], json!(["question"]));
+    assert!(
+        history["inputSchema"]["properties"]
+            .get("config_dir")
+            .is_none()
     );
     let tools = [named("search").clone()];
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
@@ -3051,6 +3054,8 @@ struct HttpClient {
     session: Option<String>,
     root: Option<String>,
     header: Option<String>,
+    /// The Claude Code profile, in `X-Claude-Config-Dir`.
+    profile: Option<String>,
     /// The negotiated revision, sent with every later request.
     version: Option<String>,
     http: reqwest::blocking::Client,
@@ -3079,6 +3084,9 @@ impl HttpClient {
         }
         if let Some(header) = &self.header {
             request = request.header("X-Oko-Directory", header);
+        }
+        if let Some(profile) = &self.profile {
+            request = request.header("X-Claude-Config-Dir", profile);
         }
         if let Some(version) = &self.version {
             request = request.header("MCP-Protocol-Version", version);
@@ -3121,6 +3129,7 @@ impl HttpClient {
             session: None,
             root: root.map(|root| root.to_str().unwrap().to_owned()),
             header: header.map(|header| header.to_str().unwrap().to_owned()),
+            profile: None,
             version: None,
             http: reqwest::blocking::Client::new(),
             id: 0,
@@ -3286,7 +3295,7 @@ fn one_http_server_serves_every_session_in_the_repository_each_search_names() {
 }
 
 #[test]
-fn history_searches_the_config_directory_the_call_names() {
+fn history_searches_the_profile_its_connection_names() {
     let root = fixture();
     let config = tempfile::tempdir().unwrap();
     fs::create_dir_all(config.path().join("projects/-work-app")).unwrap();
@@ -3299,7 +3308,15 @@ fn history_searches_the_config_directory_the_call_names() {
         )
     };
     fs::write(&transcript, prompt("rotate the signing keys")).unwrap();
-    let mut client = Client::start(root.path(), true, None);
+    let cache = tempfile::tempdir().unwrap();
+    let dir = config.path().to_string_lossy().into_owned();
+    let mut client = Client::start_with_env(
+        root.path(),
+        true,
+        None,
+        cache.path(),
+        &[("OKO_CLAUDE_CONFIG_DIR", dir.as_str())],
+    );
     client.initialize();
     let call = |client: &mut Client, args: Value| {
         let response = client.request("tools/call", json!({"name":"history","arguments":args}));
@@ -3312,11 +3329,7 @@ fn history_searches_the_config_directory_the_call_names() {
                 .to_owned(),
         )
     };
-    let dir = config.path().to_string_lossy().into_owned();
-    let (error, text) = call(
-        &mut client,
-        json!({"config_dir":dir,"question":"signing keys"}),
-    );
+    let (error, text) = call(&mut client, json!({"question":"signing keys"}));
     assert!(!error, "{text}");
     assert!(
         text.contains("1 prompts and replies in 1 sessions, indexed now."),
@@ -3333,10 +3346,7 @@ fn history_searches_the_config_directory_the_call_names() {
         .unwrap()
         .write_all(prompt("renew the TLS certificate").as_bytes())
         .unwrap();
-    let (_, text) = call(
-        &mut client,
-        json!({"config_dir":dir,"question":"certificate"}),
-    );
+    let (_, text) = call(&mut client, json!({"question":"certificate"}));
     assert!(
         text.contains("2 prompts and replies in 1 sessions, updated now."),
         "{text}"
@@ -3345,11 +3355,14 @@ fn history_searches_the_config_directory_the_call_names() {
         text.contains("s1.jsonl:2\n  renew the TLS certificate"),
         "{text}"
     );
-    let (error, text) = call(
-        &mut client,
-        json!({"config_dir":"relative","question":"keys"}),
+    // A connection that names no profile says how to fix it.
+    let mut unnamed = Client::start(root.path(), true, None);
+    unnamed.initialize();
+    let (error, text) = call(&mut unnamed, json!({"question":"keys"}));
+    assert!(
+        error && text.contains("rerun `oko setup --client claude`"),
+        "{text}"
     );
-    assert!(error && text.contains("absolute path"), "{text}");
 }
 
 #[test]
@@ -3400,6 +3413,47 @@ fn a_shared_server_reports_its_own_state_and_oko_status_reads_it() {
     assert!(!failed, "{text}");
     assert_eq!(status()["workspaces"], json!([root]));
 
+    // `history` searches the profile the connection names in its header;
+    // a session without one is told to rerun setup.
+    let profile = tempfile::tempdir().unwrap();
+    fs::create_dir_all(profile.path().join("projects/-work")).unwrap();
+    fs::write(
+        profile.path().join("projects/-work/s1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"s1","cwd":"/work","timestamp":"2026-11-01T10:00:00Z",
+                "message":{"content":"rotate the signing keys"}})
+        ),
+    )
+    .unwrap();
+    let profile_dir = profile.path().canonicalize().unwrap();
+    let history = |client: &mut HttpClient| {
+        let response = client.request(
+            "tools/call",
+            json!({"name":"history","arguments":{"question":"signing keys"}}),
+        );
+        (
+            response["result"]["isError"] == true,
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let (failed, text) = history(&mut client);
+    assert!(
+        failed && text.contains("rerun `oko setup --client claude`"),
+        "{text}"
+    );
+    let mut named = HttpClient::connect(&url, None);
+    named.profile = Some(profile_dir.to_string_lossy().into_owned());
+    let (failed, text) = history(&mut named);
+    assert!(
+        !failed && text.contains("rotate the signing keys"),
+        "{text}"
+    );
+    assert_eq!(status()["histories"], json!([profile_dir]));
+
     let port = url.rsplit(':').next().unwrap().trim_end_matches("/mcp");
     let output = Command::new(env!("CARGO_BIN_EXE_oko"))
         .args(["status", "--port", port])
@@ -3419,8 +3473,9 @@ fn a_shared_server_reports_its_own_state_and_oko_status_reads_it() {
     );
     assert!(
         text.contains(&format!(
-            "In memory: 1 indexed directory, 0 session histories.\n  {}",
-            root.display()
+            "In memory: 1 indexed directory, 1 session history.\n  {}\n  {}",
+            root.display(),
+            profile_dir.display()
         )),
         "{text}"
     );
