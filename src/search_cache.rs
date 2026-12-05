@@ -716,6 +716,58 @@ fn same_manifest(files: &[CachedFile], sources: &[search::WorkspaceFile]) -> boo
             .all(|(cached, source)| cached.path == source.path && cached.digest == source.digest)
 }
 
+/// Where saved indexes live (OKO_CACHE_DIR, else the user cache directory),
+/// and each one's root and size in bytes, largest first. The root is read
+/// from the file's header; a file without a readable one is named by itself.
+pub fn saved_indexes() -> (Option<PathBuf>, Vec<(String, u64)>) {
+    let Some(directory) = WorkspaceCache::new().directory else {
+        return (None, Vec::new());
+    };
+    let mut indexes: Vec<(String, u64)> = fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with('v') && name.ends_with(".bin")
+        })
+        .filter_map(|entry| {
+            let bytes = entry.metadata().ok()?.len();
+            let path = entry.path();
+            let root = saved_root(&path).map_or_else(
+                || path.display().to_string(),
+                |root| root.display().to_string(),
+            );
+            Some((root, bytes))
+        })
+        .collect();
+    indexes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (Some(directory), indexes)
+}
+
+/// The root a saved index belongs to: the start of its snapshot, read
+/// without loading the rest.
+fn saved_root(path: &Path) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Head {
+        _version: u32,
+        root: PathBuf,
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() < 65 || bytes[64] != b'\n' {
+        return None;
+    }
+    postcard::take_from_bytes::<Head>(&bytes[65..])
+        .ok()
+        .map(|(head, _)| head.root)
+}
+
 fn read_snapshot(path: &Path, root: &Path) -> Result<DiskSnapshot> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_SNAPSHOT_BYTES {

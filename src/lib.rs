@@ -1,6 +1,7 @@
 pub mod connected;
 pub mod context;
 pub mod floor;
+pub mod history;
 pub mod investigate;
 pub mod jev_log;
 pub mod navigation;

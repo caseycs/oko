@@ -246,9 +246,17 @@ fn stdio_handshake_schema_search_and_fresh_files() {
     let mut client = Client::start(root.path(), true, None);
     client.initialize();
     let listed = client.request("tools/list", json!({}));
-    let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "search");
+    let listed = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let named = |name: &str| listed.iter().find(|tool| tool["name"] == name).unwrap();
+    // Session history is deferred: it costs no schema on turns that skip it.
+    let history = named("history");
+    assert!(history.get("_meta").is_none(), "{history}");
+    assert_eq!(
+        history["inputSchema"]["required"],
+        json!(["config_dir", "question"])
+    );
+    let tools = [named("search").clone()];
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
     // Unknown fields are ignored rather than refused.
@@ -3275,4 +3283,164 @@ fn one_http_server_serves_every_session_in_the_repository_each_search_names() {
     let context = hook_context(&json!({"result":{"isError":failed, "content":[{"text":text}]}}))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(context.contains("fn authenticate_user"), "{context}");
+}
+
+#[test]
+fn history_searches_the_config_directory_the_call_names() {
+    let root = fixture();
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir_all(config.path().join("projects/-work-app")).unwrap();
+    let transcript = config.path().join("projects/-work-app/s1.jsonl");
+    let prompt = |text: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"s1","cwd":"/work/app","gitBranch":"main",
+                "timestamp":"2026-11-01T10:00:00Z","message":{"content":text}})
+        )
+    };
+    fs::write(&transcript, prompt("rotate the signing keys")).unwrap();
+    let mut client = Client::start(root.path(), true, None);
+    client.initialize();
+    let call = |client: &mut Client, args: Value| {
+        let response = client.request("tools/call", json!({"name":"history","arguments":args}));
+        let result = &response["result"];
+        (
+            result["isError"] == true,
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let dir = config.path().to_string_lossy().into_owned();
+    let (error, text) = call(
+        &mut client,
+        json!({"config_dir":dir,"question":"signing keys"}),
+    );
+    assert!(!error, "{text}");
+    assert!(
+        text.contains("1 prompts and replies in 1 sessions, indexed now."),
+        "{text}"
+    );
+    assert!(
+        text.contains("s1.jsonl:1\n  rotate the signing keys"),
+        "{text}"
+    );
+    // A message appended since is found by the next call.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap()
+        .write_all(prompt("renew the TLS certificate").as_bytes())
+        .unwrap();
+    let (_, text) = call(
+        &mut client,
+        json!({"config_dir":dir,"question":"certificate"}),
+    );
+    assert!(
+        text.contains("2 prompts and replies in 1 sessions, updated now."),
+        "{text}"
+    );
+    assert!(
+        text.contains("s1.jsonl:2\n  renew the TLS certificate"),
+        "{text}"
+    );
+    let (error, text) = call(
+        &mut client,
+        json!({"config_dir":"relative","question":"keys"}),
+    );
+    assert!(error && text.contains("absolute path"), "{text}");
+}
+
+#[test]
+fn a_shared_server_reports_its_own_state_and_oko_status_reads_it() {
+    let cache = tempfile::tempdir().unwrap();
+    let jev_log = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oko"))
+        .args(["mcp", "--port", "0", "--no-jev"])
+        .env("OKO_CACHE_DIR", cache.path())
+        .env("OKO_NO_CACHE", "0")
+        .env("TYPESAFE_API_KEY", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut announced = String::new();
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    log.read_line(&mut announced).unwrap();
+    thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+    let url = announced
+        .trim()
+        .strip_prefix("oko: serving MCP on ")
+        .unwrap_or_else(|| panic!("{announced}"))
+        .to_owned();
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server = Kill(child);
+    let status_url = url.replace("/mcp", "/status");
+    let status = || -> Value { reqwest::blocking::get(&status_url).unwrap().json().unwrap() };
+
+    let before = status();
+    assert_eq!(before["pid"], server.0.id());
+    assert_eq!(before["workspaces"], json!([]));
+    assert!(before["residentBytes"].as_u64().unwrap() > 0, "{before}");
+
+    let repository = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repository.path().join(".git")).unwrap();
+    fs::write(repository.path().join("auth.rs"), "fn authenticate() {}\n").unwrap();
+    let root = repository.path().canonicalize().unwrap();
+    let mut client = HttpClient::connect(&url, None);
+    let (failed, text) = client.search(json!({"question":"authenticate", "directory": root}));
+    assert!(!failed, "{text}");
+    assert_eq!(status()["workspaces"], json!([root]));
+
+    let port = url.rsplit(':').next().unwrap().trim_end_matches("/mcp");
+    let output = Command::new(env!("CARGO_BIN_EXE_oko"))
+        .args(["status", "--port", port])
+        .env("OKO_CACHE_DIR", cache.path())
+        .env("OKO_JEV_LOG_DIR", jev_log.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("running on {url}: pid {}", server.0.id())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "In memory: 1 indexed directory, 0 session histories.\n  {}",
+            root.display()
+        )),
+        "{text}"
+    );
+    // The saved index is named by the repository its header records.
+    assert!(
+        text.contains("Indexes on disk: ") && text.contains(&format!("  {}\n", root.display())),
+        "{text}"
+    );
+    assert!(text.ends_with("Jev: no requests logged.\n"), "{text}");
+
+    drop(server);
+    let output = Command::new(env!("CARGO_BIN_EXE_oko"))
+        .args(["status", "--port", port])
+        .env("OKO_CACHE_DIR", cache.path())
+        .env("OKO_JEV_LOG_DIR", jev_log.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.starts_with(&format!("Oko is not running on port {port}.")),
+        "{text}"
+    );
 }

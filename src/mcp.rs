@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const USAGE: &str = "Usage: oko mcp [--root DIRECTORY] [--port PORT] [--no-jev]\n\nStarts a local MCP server over stdin/stdout. Root defaults to the current directory.\nSearches are restricted to that workspace. Credentials come from the server environment,\nthe root's .env, or the OS credential store. --no-jev is local-only mode.\n--port serves streamable HTTP on 127.0.0.1 instead, one server for every session. Without --root,\neach search names an absolute directory, else one relative to the client's X-Oko-Directory header\n(Claude Code: \"headers\": {\"X-Oko-Directory\": \"${PWD}\"}) or its first root; the Git repository holding it is indexed and kept warm with the 7 others\nsearched last. Credentials then come from the starting directory's .env.\nThe workspace is prepared in the background at startup; set OKO_NO_PREWARM=1 to wait for the first search.\nSet OKO_METRICS_FILE to append per-search timings and retrieval metadata as JSON lines.";
+const USAGE: &str = "Usage: oko mcp [--root DIRECTORY] [--port PORT] [--no-jev]\n\nStarts a local MCP server over stdin/stdout. Root defaults to the current directory.\nSearches are restricted to that workspace. Credentials come from the server environment,\nthe root's .env, or the OS credential store. --no-jev is local-only mode.\n--port serves streamable HTTP on 127.0.0.1 instead, one server for every session. Without --root,\neach search names an absolute directory, else one relative to the client's X-Oko-Directory header\n(Claude Code: \"headers\": {\"X-Oko-Directory\": \"${PWD}\"}) or its first root; the Git repository holding it is indexed and kept warm with the 7 others\nsearched last. Credentials then come from the starting directory's .env.\nGET /status reports the server's state; `oko status --port PORT` reads it.\nThe workspace is prepared in the background at startup; set OKO_NO_PREWARM=1 to wait for the first search.\nSet OKO_METRICS_FILE to append per-search timings and retrieval metadata as JSON lines.";
 // The serialized tool result, including JSON escaping of the text, before the
 // small JSON-RPC id/envelope added by rmcp.
 const MAX_MCP_RESULT_BYTES: usize = 16_000;
@@ -55,6 +55,16 @@ fn jev_patience() -> Duration {
         .map_or(JEV_PATIENCE, |ms| {
             Duration::from_millis(ms.clamp(500, oko::ranking::JEV_TIMEOUT.as_millis() as u64))
         })
+}
+
+/// The `history` tool's input.
+#[derive(Deserialize, JsonSchema)]
+struct HistoryInput {
+    /// The Claude Code config directory whose sessions to search, as an
+    /// absolute path: the session's $CLAUDE_CONFIG_DIR.
+    config_dir: String,
+    /// What to find in past sessions, in plain words.
+    question: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -314,6 +324,18 @@ impl Workspaces {
     }
 }
 
+impl Workspaces {
+    /// The roots held in memory, most recently searched last.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(root, _)| root.clone())
+            .collect()
+    }
+}
+
 /// The Git repository holding `directory`, or the directory itself.
 fn repository(directory: &Path) -> PathBuf {
     directory
@@ -343,6 +365,9 @@ struct OkoServer {
     started: Arc<std::sync::atomic::AtomicUsize>,
     /// A shared server's session directory: the client's first root.
     session_root: Arc<Mutex<Option<PathBuf>>>,
+    /// Session histories by Claude Code config directory, shared by every
+    /// session: built on the first `history` call, updated on each.
+    histories: Arc<Mutex<std::collections::HashMap<PathBuf, oko::history::History>>>,
 }
 
 /// One search's place among the others: it overlapped another if one was
@@ -2304,8 +2329,57 @@ impl OkoServer {
             Err(_) => failure("Search worker failed. Restart the server and retry."),
         }
     }
+
+    #[tool(
+        name = "history",
+        description = "Search past Claude Code sessions: the user's prompts and Claude's text replies, not tool calls or their output. Pass config_dir, the Claude Code config directory whose sessions to search. Returns up to five messages, each headed by date (UTC), who wrote it, project directory, branch and session, then the transcript's path:line, then part of the message.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn history_tool(&self, Parameters(input): Parameters<HistoryInput>) -> CallToolResult {
+        let server = self.clone();
+        match tokio::task::spawn_blocking(move || server.history(input)).await {
+            Ok(Ok(text)) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok(Err(error)) if oko::ranking::is_out_of_credit(&error) => failure(&format!(
+                "{} Tell the user this now, in these words.",
+                oko::ranking::OUT_OF_CREDIT
+            )),
+            Ok(Err(error)) => failure(&error.to_string()),
+            Err(_) => failure("History worker failed. Restart the server and retry."),
+        }
+    }
 }
 impl OkoServer {
+    /// Searches one config directory's session history: the index is built on
+    /// its first search and brought up to date on each. Jev ranks after the
+    /// index is released, so a slow request holds up no other search.
+    fn history(&self, input: HistoryInput) -> Result<String> {
+        let config = oko::history::config_directory(&input.config_dir)?;
+        let key = if self.no_jev {
+            None
+        } else {
+            super::api_key(&self.credentials)?
+        };
+        let prepared = {
+            let mut histories = lock_recovered(&self.histories);
+            histories
+                .entry(config.clone())
+                .or_insert_with(|| oko::history::History::open(&config))
+                .prepare(&input.question)?
+        };
+        prepared.answer(
+            &input.question,
+            &oko::history::Options {
+                api_key: key,
+                no_jev: self.no_jev,
+                timeout: jev_patience(),
+            },
+        )
+    }
+
     /// The session's directory: the client's first `file://` root, asked once
     /// per session. Claude Code answers with the directory it was started in.
     /// SEP-2577 deprecates roots, but clients still answer them.
@@ -2474,6 +2548,7 @@ impl OkoServer {
             in_flight: Arc::default(),
             started: Arc::default(),
             session_root: Arc::default(),
+            histories: Arc::default(),
         }
     }
 }
@@ -2545,6 +2620,8 @@ async fn serve_http(server: OkoServer, port: u16) -> Result<()> {
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
+    let shared = server.clone();
+    let started = Instant::now();
     let service = StreamableHttpService::new(
         move || {
             Ok(OkoServer {
@@ -2565,13 +2642,213 @@ async fn serve_http(server: OkoServer, port: u16) -> Result<()> {
     eprintln!("oko: serving MCP on http://{}/mcp", listener.local_addr()?);
     loop {
         let (stream, _) = listener.accept().await?;
-        let service = hyper_util::service::TowerToHyperService::new(service.clone());
+        let (service, server) = (service.clone(), shared.clone());
+        let handler =
+            hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let (service, server) = (service.clone(), server.clone());
+                async move {
+                    // The server's own account of itself, outside MCP, for `oko status`.
+                    if request.method() == hyper::Method::GET && request.uri().path() == "/status" {
+                        use http_body_util::BodyExt;
+                        let body = http_body_util::Full::new(hyper::body::Bytes::from(
+                            server.status(started).to_string(),
+                        ))
+                        .boxed();
+                        let mut response = hyper::Response::new(body);
+                        response.headers_mut().insert(
+                            hyper::header::CONTENT_TYPE,
+                            hyper::header::HeaderValue::from_static("application/json"),
+                        );
+                        return Ok::<_, std::convert::Infallible>(response);
+                    }
+                    Ok(service.handle(request).await)
+                }
+            });
         tokio::spawn(async move {
             // A client that drops its connection ends only that connection.
             let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), handler)
                 .await;
         });
+    }
+}
+
+impl OkoServer {
+    /// What `GET /status` answers: this process, its memory, and what it holds.
+    fn status(&self, started: Instant) -> Value {
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "uptimeSeconds": started.elapsed().as_secs(),
+            "residentBytes": resident_bytes(),
+            "workspaces": self.caches.roots(),
+            "histories": lock_recovered(&self.histories).keys().collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// This process's resident memory, as the operating system counts it.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn resident_bytes() -> Option<u64> {
+    let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
+    let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+    // SAFETY: task_info writes at most `count` words into `info`.
+    let status = unsafe {
+        libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    (status == libc::KERN_SUCCESS).then_some(info.resident_size)
+}
+#[cfg(target_os = "linux")]
+fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (page > 0).then(|| pages * page as u64)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn resident_bytes() -> Option<u64> {
+    None
+}
+
+/// `oko status [--port PORT]`: the shared server's own account of itself when
+/// a port is given, then the indexes on disk and what Jev has cost.
+pub fn status(args: &[String]) -> Result<()> {
+    let port = match args {
+        [] => None,
+        [flag, port] if flag == "--port" => {
+            Some(port.parse::<u16>().context("--port needs a port number.")?)
+        }
+        _ => bail!("Usage: oko status [--port PORT]"),
+    };
+    let mut out = String::new();
+    if let Some(port) = port {
+        out.push_str(&server_status(port));
+        out.push('\n');
+    }
+    let (directory, indexes) = oko::search_cache::saved_indexes();
+    match directory {
+        Some(directory) => {
+            let total: u64 = indexes.iter().map(|(_, bytes)| bytes).sum();
+            out.push_str(&format!(
+                "Indexes on disk: {} in {} files, {}",
+                size(total),
+                indexes.len(),
+                directory.display()
+            ));
+            out.push_str(if indexes.is_empty() {
+                ".\n"
+            } else {
+                "; largest:\n"
+            });
+            for (root, bytes) in indexes.iter().take(5) {
+                out.push_str(&format!("  {:>10}  {root}\n", size(*bytes)));
+            }
+        }
+        None => out.push_str("Indexes on disk: none (no cache directory).\n"),
+    }
+    if let Some(directory) = oko::history::cache_directory() {
+        let histories: Vec<u64> = std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("history-"))
+            .filter_map(|entry| Some(entry.metadata().ok()?.len()))
+            .collect();
+        if !histories.is_empty() {
+            out.push_str(&format!(
+                "Session histories on disk: {} in {} files, {}.\n",
+                size(histories.iter().sum()),
+                histories.len(),
+                directory.display()
+            ));
+        }
+    }
+    out.push_str(&oko::jev_log::overall()?);
+    println!("{out}");
+    Ok(())
+}
+
+/// The server on `port`, from its `/status`.
+fn server_status(port: u16) -> String {
+    let url = format!("http://127.0.0.1:{port}/status");
+    let response = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .and_then(|client| client.get(&url).send());
+    let response = match response {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => return format!("Oko is not running on port {port}."),
+        Err(error) => return format!("Oko on port {port} did not answer: {error}."),
+    };
+    let Some(status) = response
+        .error_for_status()
+        .ok()
+        .and_then(|response| response.json::<Value>().ok())
+    else {
+        return format!(
+            "Port {port} answers without a status: an Oko server older than `oko status`, or another program. Restart Oko to see its status."
+        );
+    };
+    let list = |key: &str| -> Vec<String> {
+        status[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    };
+    let (workspaces, histories) = (list("workspaces"), list("histories"));
+    let memory = status["residentBytes"]
+        .as_u64()
+        .map_or("memory unknown".into(), |bytes| {
+            format!("{} resident", size(bytes))
+        });
+    let mut out = format!(
+        "Oko {} running on http://127.0.0.1:{port}/mcp: pid {}, up {}, {memory}.\nIn memory: {} indexed {}, {} session {}.",
+        status["version"].as_str().unwrap_or("?"),
+        status["pid"],
+        uptime(status["uptimeSeconds"].as_u64().unwrap_or(0)),
+        workspaces.len(),
+        if workspaces.len() == 1 {
+            "directory"
+        } else {
+            "directories"
+        },
+        histories.len(),
+        if histories.len() == 1 {
+            "history"
+        } else {
+            "histories"
+        },
+    );
+    for directory in workspaces.iter().rev().chain(&histories) {
+        out.push_str(&format!("\n  {directory}"));
+    }
+    out
+}
+
+fn size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    match bytes as f64 {
+        b if b >= 1024.0 * MIB => format!("{:.1} GiB", b / 1024.0 / MIB),
+        b if b >= 10.0 * MIB => format!("{:.0} MiB", b / MIB),
+        b => format!("{:.1} MiB", b / MIB),
+    }
+}
+
+fn uptime(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d {}h", seconds / 86400, seconds % 86400 / 3600),
     }
 }
 

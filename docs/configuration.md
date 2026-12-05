@@ -66,7 +66,12 @@ The default location is `~/Library/Caches/oko/search` on macOS,
 `$XDG_CACHE_HOME/oko/search` (or `~/.cache/oko/search`) on Linux, and
 `%LOCALAPPDATA%\oko\search` on Windows.
 
-Set `OKO_CACHE_DIR` in the process environment to choose the cache directory, or
+Searched [session histories](mcp.md#session-history) are saved beside it, in
+`oko/history` under the same user cache directory, one private file per Claude
+Code config directory.
+
+Set `OKO_CACHE_DIR` in the process environment to choose the cache directory (session
+histories then go in the same directory, named `history-*.bin`), or
 `OKO_NO_CACHE=1` to bypass memory and disk reuse. These settings are not read from
 `.env`. Set `OKO_NO_WATCH=1` to retain preparation caching but read and hash all
 files on every request, for example on an unusual or remote filesystem. One-shot
@@ -96,7 +101,9 @@ tokens and their cost at TypeSafe's list price ($0.042 per million input tokens;
 output is free). The log is one JSON Lines file per month in `jev-log` under the
 user cache directory's `oko` folder, holding each request's time, workspace path,
 phase, status, duration and token counts, never the question, code or key.
-`OKO_JEV_LOG_DIR` moves it; `OKO_NO_JEV_LOG=1` turns it off.
+`OKO_JEV_LOG_DIR` moves it; `OKO_NO_JEV_LOG=1` turns it off. `oko status` shows
+the total of the whole log in one line, beside the indexes on disk and, with
+`--port`, a shared server's state ([status](mcp.md#status)).
 
 Set `OKO_METRICS_FILE` for an MCP server to append one JSON line per completed
 search with timings, retrieval metadata, and the structured result packet; see the

@@ -225,6 +225,28 @@ fn render(summary: &Summary) -> String {
     out
 }
 
+/// Every Jev request logged on this machine, and its cost, in one line.
+pub fn overall() -> Result<String> {
+    let Some(dir) = directory() else {
+        return Ok("Jev: no log directory.".into());
+    };
+    let entries = read(&dir, "0000-01-01")?;
+    let mut total = Totals::default();
+    for entry in &entries {
+        total.add(entry);
+    }
+    let Some(since) = entries.iter().filter_map(|e| e.at.get(..10)).min() else {
+        return Ok("Jev: no requests logged.".into());
+    };
+    Ok(format!(
+        "Jev since {since}: {} calls, {} input tokens, ${:.4} at ${USD_PER_MILLION_INPUT} per million input tokens{}.",
+        total.calls,
+        tokens(total.input_tokens),
+        total.usd,
+        total.failed()
+    ))
+}
+
 /// `oko stats [--days N] [--json]`.
 pub fn run(args: &[String]) -> Result<()> {
     let mut days: u16 = 30;

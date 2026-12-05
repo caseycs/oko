@@ -121,6 +121,8 @@ once with Oko, in the same run. Means per session.
 oko ask "where is authentication handled?"
 oko ask "how are retries handled?" --json
 oko stats                     # what ranking has cost you
+oko status --port 9437        # a shared server's state, indexes on disk, Jev cost
+oko history "$CLAUDE_CONFIG_DIR" "why did we drop the retry queue?"
 ```
 
 More in [search options](docs/search.md).
