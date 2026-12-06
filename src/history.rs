@@ -24,8 +24,11 @@ const FORMAT_VERSION: u32 = 1;
 const MESSAGE_BYTES: usize = 16 * 1024;
 /// Keyword matches Jev judges.
 const SHORTLIST: usize = 60;
-/// Messages shown.
-const SHOWN: usize = 5;
+/// Keyword matches one session may hold, so that one long session about the
+/// question (often the asking one) leaves room for at least `SHOWN` sessions.
+const SHORTLIST_PER_SESSION: usize = SHORTLIST / SHOWN;
+/// Messages shown: one per session, unless the search is of one session.
+const SHOWN: usize = 10;
 /// Characters of a message shown to the agent, and sent to Jev.
 const SHOWN_CHARS: usize = 700;
 const JUDGED_CHARS: usize = 500;
@@ -95,6 +98,8 @@ pub struct Prepared {
     refresh: Refresh,
     terms: Vec<String>,
     candidates: Vec<(PathBuf, Message)>,
+    /// The one session searched, if any.
+    session: Option<String>,
 }
 
 pub struct Options {
@@ -183,15 +188,29 @@ impl History {
         history
     }
 
-    /// Reads what changed, then takes the keyword matches of `question`.
-    pub fn prepare(&mut self, question: &str) -> Result<Prepared> {
+    /// Reads what changed, then takes the keyword matches of `question`: in
+    /// `session` only, when given.
+    pub fn prepare(&mut self, question: &str, session: Option<&str>) -> Result<Prepared> {
         if question.trim().is_empty() {
             bail!("A non-empty question is required.");
         }
+        let session = session.map(str::trim).filter(|id| !id.is_empty());
         let refresh = self.refresh()?;
+        if let Some(id) = session
+            && !self
+                .transcripts
+                .values()
+                .flat_map(|t| &t.messages)
+                .any(|m| m.session == id)
+        {
+            bail!(
+                "No session {id} in the history of {}.",
+                self.config.display()
+            );
+        }
         let terms: Vec<String> = query_terms(question);
         let candidates = self
-            .keyword_matches(&terms, SHORTLIST)
+            .keyword_matches(&terms, SHORTLIST, session)
             .into_iter()
             .map(|(key, message)| (self.config.join(key), message.clone()))
             .collect();
@@ -208,6 +227,7 @@ impl History {
             refresh,
             terms,
             candidates,
+            session: session.map(str::to_owned),
         })
     }
 
@@ -367,8 +387,15 @@ impl History {
         }
     }
 
-    /// BM25 over all messages, newest first among equal scores.
-    fn keyword_matches(&self, terms: &[String], limit: usize) -> Vec<(&str, &Message)> {
+    /// BM25 over all messages, or over one session's, newest first among
+    /// equal scores. Across sessions, each holds at most
+    /// `SHORTLIST_PER_SESSION` of the `limit`.
+    fn keyword_matches(
+        &self,
+        terms: &[String],
+        limit: usize,
+        session: Option<&str>,
+    ) -> Vec<(&str, &Message)> {
         let ids: Vec<u32> = terms
             .iter()
             .filter_map(|term| self.vocabulary.get(term).copied())
@@ -381,6 +408,7 @@ impl History {
             .iter()
             .flat_map(|(key, t)| t.messages.iter().map(move |m| (key.as_str(), m)))
             .collect();
+        // Statistics stay those of the whole history; only the scored set narrows.
         let tf = |message: &Message, id: u32| {
             message
                 .terms
@@ -401,6 +429,7 @@ impl History {
         const B: f64 = 0.75;
         let mut scored: Vec<(f64, &str, &Message)> = all
             .into_iter()
+            .filter(|(_, message)| session.is_none_or(|id| message.session == id))
             .filter_map(|(key, message)| {
                 let norm = K1 * (1.0 - B + B * message.length as f64 / average.max(1.0));
                 let score: f64 = ids
@@ -418,8 +447,22 @@ impl History {
             b.0.total_cmp(&a.0)
                 .then_with(|| b.2.timestamp.cmp(&a.2.timestamp))
         });
-        scored.truncate(limit);
-        scored.into_iter().map(|(_, key, m)| (key, m)).collect()
+        let per_session = if session.is_some() {
+            limit
+        } else {
+            SHORTLIST_PER_SESSION
+        };
+        let mut taken: HashMap<&str, usize> = HashMap::new();
+        scored
+            .into_iter()
+            .filter(|(_, _, m)| {
+                let count = taken.entry(m.session.as_str()).or_default();
+                *count += 1;
+                *count <= per_session
+            })
+            .take(limit)
+            .map(|(_, key, m)| (key, m))
+            .collect()
     }
 }
 
@@ -430,8 +473,8 @@ struct SavedRef<'a> {
 }
 
 impl Prepared {
-    /// Up to five messages: the ones Jev judges relevant, in its order, or
-    /// keyword order when Jev is not asked or cannot answer in time.
+    /// Up to ten messages, one per session unless one session is searched: the ones Jev judges relevant, in its order, or keyword order
+    /// when Jev is not asked or cannot answer in time.
     pub fn answer(&self, question: &str, options: &Options) -> Result<String> {
         if self.candidates.is_empty() {
             return Ok(format!(
@@ -462,7 +505,8 @@ impl Prepared {
             &items,
             &RankOptions {
                 api_key: options.api_key.clone(),
-                limit: SHOWN,
+                // Every relevant one: the cap per session can skip some.
+                limit: items.len(),
                 no_jev: false,
                 intent: RankingIntent::General,
                 timeout: options.timeout,
@@ -474,7 +518,7 @@ impl Prepared {
             Ok(ranking) if ranking.results.is_empty() => {
                 let mut text = self.header();
                 text.push_str("\nNo message was judged relevant. Closest keyword matches:\n");
-                for (path, message) in self.candidates.iter().take(SHOWN) {
+                for (path, message) in self.shown(self.candidates.iter()) {
                     let first = message.text.lines().next().unwrap_or("");
                     let first: String = first.chars().take(100).collect();
                     text.push_str(&format!(
@@ -487,13 +531,13 @@ impl Prepared {
                 Ok(text)
             }
             Ok(ranking) => {
-                let chosen: Vec<&(PathBuf, Message)> = ranking
+                let relevant: Vec<&(PathBuf, Message)> = ranking
                     .results
                     .iter()
                     .filter_map(|item| item.id.parse::<usize>().ok())
                     .filter_map(|index| self.candidates.get(index))
                     .collect();
-                Ok(self.render(&chosen, None))
+                Ok(self.render(&relevant, None))
             }
             Err(error) if !ranking::is_out_of_credit(&error) => match unavailable(&calls) {
                 Some(reason) => Ok(self.render(
@@ -509,7 +553,26 @@ impl Prepared {
     }
 
     fn keyword_order(&self) -> Vec<&(PathBuf, Message)> {
-        self.candidates.iter().take(SHOWN).collect()
+        self.candidates.iter().collect()
+    }
+
+    /// The first `SHOWN` of `order`, one per session unless the search is of
+    /// one session.
+    fn shown<'a>(
+        &self,
+        order: impl Iterator<Item = &'a (PathBuf, Message)>,
+    ) -> Vec<&'a (PathBuf, Message)> {
+        let mut seen: Vec<&str> = Vec::new();
+        order
+            .filter(|(_, m)| {
+                self.session.is_some() || {
+                    let new = !seen.contains(&m.session.as_str());
+                    seen.push(&m.session);
+                    new
+                }
+            })
+            .take(SHOWN)
+            .collect()
     }
 
     fn header(&self) -> String {
@@ -520,22 +583,28 @@ impl Prepared {
         } else {
             ""
         };
-        format!(
+        let mut header = format!(
             "History of {}: {} prompts and replies in {} sessions{state}.",
             self.config.display(),
             self.messages,
             self.sessions
-        )
+        );
+        if let Some(id) = &self.session {
+            header.push_str(&format!(" Session {id} only."));
+        }
+        header
     }
 
-    fn render(&self, chosen: &[&(PathBuf, Message)], note: Option<&str>) -> String {
+    /// The messages `shown` of `order`.
+    fn render(&self, order: &[&(PathBuf, Message)], note: Option<&str>) -> String {
+        let chosen = self.shown(order.iter().copied());
         let mut text = self.header();
         text.push('\n');
         if let Some(note) = note {
             text.push_str(note);
             text.push('\n');
         }
-        for (path, message) in chosen {
+        for (path, message) in &chosen {
             text.push_str(&format!(
                 "\n{} · session {}\n{}:{}\n",
                 describe(message),
@@ -925,7 +994,7 @@ mod tests {
         )
         .unwrap();
         let mut history = History::open_in(config.path(), None);
-        let prepared = history.prepare("how did we deploy billing?").unwrap();
+        let prepared = history.prepare("how did we deploy billing?", None).unwrap();
         let options = Options {
             api_key: None,
             no_jev: true,
@@ -943,12 +1012,76 @@ mod tests {
         assert!(s2 < s1, "{text}");
         assert!(text.contains("2026-11-03 10:00 UTC · you · /work/app (main) · session s2"));
         assert!(!text.contains("fonts"), "{text}");
-        let none = history.prepare("kubernetes").unwrap();
+        let none = history.prepare("kubernetes", None).unwrap();
         assert!(
             none.answer("kubernetes", &options)
                 .unwrap()
                 .contains("try other words")
         );
+    }
+
+    #[test]
+    fn shows_one_message_per_session_unless_one_session_is_searched() {
+        let config = config();
+        // The asking session repeats the question's words most and newest.
+        let busy: String = (0..12)
+            .map(|i| {
+                prompt(
+                    "busy",
+                    "deploy billing",
+                    &format!("2026-11-05T10:00:{i:02}Z"),
+                )
+            })
+            .collect();
+        fs::write(config.path().join("projects/-work-app/busy.jsonl"), busy).unwrap();
+        for (session, day) in [("a", "01"), ("b", "02"), ("c", "03")] {
+            let transcript: String = (0..3)
+                .map(|i| {
+                    reply(
+                        session,
+                        "deploy billing",
+                        &format!("2026-11-{day}T10:00:0{i}Z"),
+                    )
+                })
+                .collect();
+            fs::write(
+                config
+                    .path()
+                    .join(format!("projects/-work-app/{session}.jsonl")),
+                transcript,
+            )
+            .unwrap();
+        }
+        let options = Options {
+            api_key: None,
+            no_jev: true,
+            timeout: Duration::from_secs(1),
+        };
+        let mut history = History::open_in(config.path(), None);
+        let sessions = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.split(" · session ").nth(1))
+                .map(str::to_owned)
+                .collect()
+        };
+        let text = history
+            .prepare("deploy billing", None)
+            .unwrap()
+            .answer("deploy billing", &options)
+            .unwrap();
+        assert_eq!(sessions(&text), ["busy", "c", "b", "a"], "{text}");
+        let text = history
+            .prepare("deploy billing", Some("busy"))
+            .unwrap()
+            .answer("deploy billing", &options)
+            .unwrap();
+        assert!(text.contains("Session busy only."), "{text}");
+        assert_eq!(sessions(&text), ["busy"; 10], "{text}");
+        let error = history
+            .prepare("deploy billing", Some("gone"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("No session gone"), "{error}");
     }
 
     #[test]

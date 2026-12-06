@@ -63,6 +63,9 @@ fn jev_patience() -> Duration {
 struct HistoryInput {
     /// What to find in past sessions, in plain words.
     question: String,
+    /// A session id from an earlier result: search only that session.
+    #[serde(default)]
+    session: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -2330,7 +2333,7 @@ impl OkoServer {
 
     #[tool(
         name = "history",
-        description = "Search past Claude Code sessions of this Claude Code profile: the user's prompts and Claude's text replies, not tool calls or their output. Returns up to five messages, each headed by date (UTC), who wrote it, project directory, branch and session, then the transcript's path:line, then part of the message.",
+        description = "Search past Claude Code sessions of this Claude Code profile: the user's prompts and Claude's text replies, not tool calls or their output. Returns up to ten messages, one per session, each headed by date (UTC), who wrote it, project directory, branch and session, then the transcript's path:line, then part of the message. Pass a result's session as `session` to search only that session, for more of it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2378,7 +2381,7 @@ impl OkoServer {
             histories
                 .entry(config.clone())
                 .or_insert_with(|| oko::history::History::open(&config))
-                .prepare(&input.question)?
+                .prepare(&input.question, input.session.as_deref())?
         };
         prepared.answer(
             &input.question,

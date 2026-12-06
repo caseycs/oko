@@ -699,7 +699,8 @@ program on the port, is reported as such.
 
 `history` searches past Claude Code sessions: the user's prompts and Claude's
 text replies, not tool calls, tool output, thinking or subagent transcripts.
-Its one input is `question`. It searches the Claude Code profile (config
+Its input is `question`, and optionally `session`, a session id from an earlier
+result, to search only that session. It searches the Claude Code profile (config
 directory) the connection belongs to, which `oko setup` names in the
 connection: an `X-Claude-Config-Dir` header for a shared server,
 `OKO_CLAUDE_CONFIG_DIR` in a per-project server's environment. Each profile
@@ -711,6 +712,7 @@ profile yourself:
 ```sh
 oko history "$CLAUDE_CONFIG_DIR" "why did we drop the retry queue?"
 oko history "$CLAUDE_CONFIG_DIR" --no-jev "retry queue"
+oko history "$CLAUDE_CONFIG_DIR" --session 2737cb11-4e9d-4171-a98b-8eb538621433 "retry queue"
 ```
 
 The first search of a config directory reads every `projects/*/*.jsonl`
@@ -721,9 +723,11 @@ each history in memory after its first search. A line still being written is
 left for the next search.
 
 Keyword ranking (BM25 over stemmed words, newest first among equal scores)
-picks up to 60 messages, and Jev judges them, as for code. Up to five are
-shown, each as date (UTC), who wrote it, project directory, branch and
-session, the transcript's `path:line`, and about 700 characters of the message
+picks up to 60 messages, at most 6 from one session, and Jev judges them, as
+for code. Up to ten are shown, one per session, so that one long session about
+the question (often the asking one, which already holds it) leaves room for
+others; a search of one session shows up to ten of it. Each is shown as date (UTC), who wrote it, project directory, branch
+and session, the transcript's `path:line`, and about 700 characters of the message
 around the first word of the question. When Jev rejects them all, the closest
 keyword matches are named in one line each. When Jev is slow, unreachable or
 overloaded, keyword order is shown with a note; `--no-jev` (or a `--no-jev`

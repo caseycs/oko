@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--port PORT] [--no-jev]\n       oko auth login|status|logout\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko history CONFIG_DIR [--no-jev] \"question\"\n       oko status [--port PORT]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nNormal ranking requires a TypeSafe key: run `oko auth login`, set TYPESAFE_API_KEY, or use .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--port PORT] [--no-jev]\n       oko auth login|status|logout\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko history CONFIG_DIR [--no-jev] [--session ID] \"question\"\n       oko status [--port PORT]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nNormal ranking requires a TypeSafe key: run `oko auth login`, set TYPESAFE_API_KEY, or use .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -126,29 +126,40 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
     Ok(parsed)
 }
 
-/// `oko history CONFIG_DIR [--no-jev] question`: past Claude Code sessions of
-/// one config directory, its index built on the first search and updated on
-/// each.
+/// `oko history CONFIG_DIR [--no-jev] [--session ID] question`: past Claude
+/// Code sessions of one config directory, or one session of it, the index
+/// built on the first search and updated on each.
 fn history(args: &[String], cwd: &Path) -> Result<()> {
-    let usage = "Usage: oko history CONFIG_DIR [--no-jev] \"question\"";
-    let no_jev = args.iter().any(|arg| arg == "--no-jev");
-    if let Some(flag) = args
-        .iter()
-        .find(|arg| arg.starts_with("--") && *arg != "--no-jev")
-    {
-        bail!("Unknown option {flag}.\n{usage}");
+    let usage = "Usage: oko history CONFIG_DIR [--no-jev] [--session ID] \"question\"";
+    let mut no_jev = false;
+    let mut session = None;
+    let mut rest = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-jev" => no_jev = true,
+            "--session" => {
+                session = Some(
+                    args.next()
+                        .with_context(|| format!("--session needs a session id.\n{usage}"))?,
+                )
+            }
+            flag if flag.starts_with("--") => bail!("Unknown option {flag}.\n{usage}"),
+            _ => rest.push(arg.as_str()),
+        }
     }
-    let mut rest = args.iter().filter(|arg| *arg != "--no-jev");
+    let mut rest = rest.into_iter();
     let config = rest
         .next()
         .with_context(|| format!("CONFIG_DIR is required.\n{usage}"))?;
-    let question = rest.map(String::as_str).collect::<Vec<_>>().join(" ");
+    let question = rest.collect::<Vec<_>>().join(" ");
     if question.trim().is_empty() {
         bail!("A question is required.\n{usage}");
     }
     let config = oko::history::config_directory(config)?;
     let key = if no_jev { None } else { api_key(cwd)? };
-    let prepared = oko::history::History::open(&config).prepare(&question)?;
+    let prepared =
+        oko::history::History::open(&config).prepare(&question, session.map(String::as_str))?;
     print!(
         "{}",
         prepared.answer(
